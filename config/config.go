@@ -97,6 +97,10 @@ type Incus struct {
 	// the "default" profile to any newly created instance.
 	IncludeDefaultProfile bool `toml:"include_default_profile" json:"include-default-profile"`
 
+	// EmptySourceFlavor names the one pre-provisioned profile allowed to use
+	// the cifast-host-install image selector without an Incus image.
+	EmptySourceFlavor string `toml:"empty_source_flavor" json:"empty-source-flavor,omitempty"`
+
 	// URL holds the URL of the remote Incus server.
 	// example: https://10.10.10.1:8443/
 	URL string `toml:"url" json:"url"`
