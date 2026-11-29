@@ -45,6 +45,10 @@ func (m *MockIncusServer) CreateInstance(instance api.InstancesPost) (op incus.O
 	return args.Get(0).(incus.Operation), args.Error(1)
 }
 
+func (m *MockIncusServer) CreateInstanceFile(name, path string, file incus.InstanceFileArgs) error {
+	return m.Called(name, path, file).Error(0)
+}
+
 func (m *MockIncusServer) UpdateInstanceState(name string, state api.InstanceStatePut, ETag string) (op incus.Operation, err error) {
 	args := m.Called(name, state, ETag)
 	return args.Get(0).(incus.Operation), args.Error(1)

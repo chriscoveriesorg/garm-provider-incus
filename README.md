@@ -43,6 +43,17 @@ Image remotes in the provider config, is a map of strings to remote settings. Th
 
 You can also use locally uploaded images. Check out the [performance considerations](https://github.com/cloudbase/garm/blob/main/doc/performance_considerations.md) page for details on how to customize local images and use them with GARM.
 
+### Host-install Linux containers
+
+`empty_source_flavor` opts one configured Linux container profile into the
+`cifast-host-install` image selector. For that exact profile and selector,
+the provider creates an empty Incus instance with the guest API, privilege
+and nesting disabled. Before starting it, the provider installs the GARM
+cloud-config as a root-only NoCloud seed in its private root filesystem.
+The scale set must set `disable_updates` and leave `extra_packages` empty.
+Provision the NoCloud consumer, private runner state and approved read-only
+program mounts before selecting the profile in GARM.
+
 ### Incus Security considerations
 
 This provider does not apply any ACLs of any kind to the instances it creates. That task remains in the responsibility of the user. [Here is a guide for creating ACLs in Incus](https://linuxcontainers.org/incus/docs/master/howto/network_acls/). You can of course use ```iptables``` or ```nftables``` to create any rules you wish. I recommend you create a separate isolated incus bridge for runners, and secure it using ACLs/iptables/nftables.

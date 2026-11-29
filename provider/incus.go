@@ -18,6 +18,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
@@ -37,6 +38,8 @@ import (
 var _ execution.ExternalProvider = &Incus{}
 
 var Version = "v0.0.0-unknown"
+
+const hostInstallImage = "cifast-host-install"
 
 const (
 	// We look for this key in the config of the instances to determine if they are
@@ -112,6 +115,7 @@ type InstanceServerInterface interface {
 	UseProject(string) incus.InstanceServer
 	GetProfileNames() ([]string, error)
 	CreateInstance(api.InstancesPost) (incus.Operation, error)
+	CreateInstanceFile(instanceName string, path string, args incus.InstanceFileArgs) error
 	UpdateInstanceState(string, api.InstanceStatePut, string) (incus.Operation, error)
 	GetInstanceFull(string) (*api.InstanceFull, string, error)
 	DeleteInstance(string) (incus.Operation, error)
@@ -192,29 +196,50 @@ func (l *Incus) secureBootEnabled() string {
 	return "false"
 }
 
-func (l *Incus) getCreateInstanceArgs(ctx context.Context, bootstrapParams commonParams.BootstrapInstance, specs extraSpecs) (api.InstancesPost, error) {
+func (l *Incus) resolveInstanceSource(params commonParams.BootstrapInstance, specs extraSpecs, arch string) (api.InstanceSource, error) {
+	instanceType := l.cfg.GetInstanceType()
+	approvedFlavor := l.cfg.EmptySourceFlavor != "" && params.Flavor == l.cfg.EmptySourceFlavor
+	if params.Image != hostInstallImage {
+		if approvedFlavor {
+			return api.InstanceSource{}, runnerErrors.NewBadRequestError("the empty-source flavor requires cifast-host-install")
+		}
+		return l.imageManager.getInstanceSource(params.Image, instanceType, arch, l.cli)
+	}
+	if !approvedFlavor {
+		return api.InstanceSource{}, runnerErrors.NewBadRequestError("cifast-host-install requires the configured empty-source flavor")
+	}
+	if instanceType != config.IncusImageContainer || params.OSType != commonParams.Linux {
+		return api.InstanceSource{}, runnerErrors.NewBadRequestError("cifast-host-install requires a Linux container")
+	}
+	if !specs.DisableUpdates || len(specs.ExtraPackages) != 0 {
+		return api.InstanceSource{}, runnerErrors.NewBadRequestError("cifast-host-install requires disabled updates and no extra packages")
+	}
+	return api.InstanceSource{Type: "none"}, nil
+}
+
+func (l *Incus) getCreateInstanceArgs(ctx context.Context, bootstrapParams commonParams.BootstrapInstance, specs extraSpecs) (api.InstancesPost, string, error) {
 	if bootstrapParams.Name == "" {
-		return api.InstancesPost{}, runnerErrors.NewBadRequestError("missing name")
+		return api.InstancesPost{}, "", runnerErrors.NewBadRequestError("missing name")
 	}
 	profiles, err := l.getProfiles(ctx, bootstrapParams.Flavor)
 	if err != nil {
-		return api.InstancesPost{}, errors.Wrap(err, "fetching profiles")
+		return api.InstancesPost{}, "", errors.Wrap(err, "fetching profiles")
 	}
 
 	arch, err := resolveArchitecture(bootstrapParams.OSArch)
 	if err != nil {
-		return api.InstancesPost{}, errors.Wrap(err, "fetching archictecture")
+		return api.InstancesPost{}, "", errors.Wrap(err, "fetching architecture")
 	}
 
 	instanceType := l.cfg.GetInstanceType()
-	instanceSource, err := l.imageManager.getInstanceSource(bootstrapParams.Image, instanceType, arch, l.cli)
+	instanceSource, err := l.resolveInstanceSource(bootstrapParams, specs, arch)
 	if err != nil {
-		return api.InstancesPost{}, errors.Wrap(err, "getting instance source")
+		return api.InstancesPost{}, "", errors.Wrap(err, "getting instance source")
 	}
 
 	tools, err := DefaultToolFetch(bootstrapParams.OSType, bootstrapParams.OSArch, bootstrapParams.Tools)
 	if err != nil {
-		return api.InstancesPost{}, errors.Wrap(err, "getting tools")
+		return api.InstancesPost{}, "", errors.Wrap(err, "getting tools")
 	}
 
 	bootstrapParams.UserDataOptions.DisableUpdatesOnBoot = specs.DisableUpdates
@@ -222,7 +247,7 @@ func (l *Incus) getCreateInstanceArgs(ctx context.Context, bootstrapParams commo
 	bootstrapParams.UserDataOptions.EnableBootDebug = specs.EnableBootDebug
 	cloudCfg, err := DefaultGetCloudconfig(bootstrapParams, tools, bootstrapParams.Name)
 	if err != nil {
-		return api.InstancesPost{}, errors.Wrap(err, "generating cloud-config")
+		return api.InstancesPost{}, "", errors.Wrap(err, "generating cloud-config")
 	}
 
 	if bootstrapParams.OSType == commonParams.Windows {
@@ -230,7 +255,6 @@ func (l *Incus) getCreateInstanceArgs(ctx context.Context, bootstrapParams commo
 	}
 
 	configMap := map[string]string{
-		"user.user-data":    cloudCfg,
 		osTypeKeyName:       string(bootstrapParams.OSType),
 		osArchKeyNAme:       string(bootstrapParams.OSArch),
 		controllerIDKeyName: l.controllerID,
@@ -239,6 +263,16 @@ func (l *Incus) getCreateInstanceArgs(ctx context.Context, bootstrapParams commo
 
 	if instanceType == config.IncusImageVirtualMachine {
 		configMap["security.secureboot"] = l.secureBootEnabled()
+	}
+
+	var seed string
+	if instanceSource.Type == "none" {
+		configMap["security.guestapi"] = "false"
+		configMap["security.privileged"] = "false"
+		configMap["security.nesting"] = "false"
+		seed = cloudCfg
+	} else {
+		configMap["user.user-data"] = cloudCfg
 	}
 
 	args := api.InstancesPost{
@@ -252,10 +286,53 @@ func (l *Incus) getCreateInstanceArgs(ctx context.Context, bootstrapParams commo
 		Name:   bootstrapParams.Name,
 		Type:   api.InstanceType(instanceType),
 	}
-	return args, nil
+	return args, seed, nil
 }
 
-func (l *Incus) launchInstance(ctx context.Context, createArgs api.InstancesPost) error {
+func writeNoCloudSeed(cli InstanceServerInterface, name, userData string) error {
+	const seedDir = "/var/lib/cloud/seed/nocloud"
+	directories := []struct {
+		path string
+		mode int
+	}{
+		{"/var", 0o755},
+		{"/var/lib", 0o755},
+		{"/var/lib/cloud", 0o700},
+		{"/var/lib/cloud/seed", 0o700},
+		{seedDir, 0o700},
+	}
+	for _, dir := range directories {
+		if err := cli.CreateInstanceFile(name, dir.path, incus.InstanceFileArgs{
+			Mode: dir.mode,
+			Type: "directory",
+		}); err != nil {
+			return errors.Wrapf(err, "creating NoCloud directory %s", dir.path)
+		}
+	}
+
+	files := []struct {
+		name    string
+		content string
+	}{
+		{"meta-data", fmt.Sprintf("instance-id: %q\n", name)},
+		{"user-data", userData},
+	}
+	for _, file := range files {
+		if err := cli.CreateInstanceFile(name, seedDir+"/"+file.name, incus.InstanceFileArgs{
+			Content: strings.NewReader(file.content),
+			Mode:    0o600,
+			Type:    "file",
+		}); err != nil {
+			return errors.Wrapf(err, "writing NoCloud %s", file.name)
+		}
+	}
+	return nil
+}
+
+func (l *Incus) launchInstance(ctx context.Context, createArgs api.InstancesPost, seed string) error {
+	if createArgs.Source.Type == "none" && seed == "" {
+		return fmt.Errorf("missing NoCloud user-data for empty instance")
+	}
 	cli, err := l.getCLI(ctx)
 	if err != nil {
 		return errors.Wrap(err, "fetching client")
@@ -270,6 +347,12 @@ func (l *Incus) launchInstance(ctx context.Context, createArgs api.InstancesPost
 	err = op.Wait()
 	if err != nil {
 		return errors.Wrap(err, "waiting for instance creation")
+	}
+
+	if createArgs.Source.Type == "none" {
+		if err := writeNoCloudSeed(cli, createArgs.Name, seed); err != nil {
+			return err
+		}
 	}
 
 	// Get Incus to start the instance (background operation)
@@ -297,12 +380,12 @@ func (l *Incus) CreateInstance(ctx context.Context, bootstrapParams commonParams
 	if err != nil {
 		return commonParams.ProviderInstance{}, errors.Wrap(err, "parsing extra specs")
 	}
-	args, err := l.getCreateInstanceArgs(ctx, bootstrapParams, extraSpecs)
+	args, seed, err := l.getCreateInstanceArgs(ctx, bootstrapParams, extraSpecs)
 	if err != nil {
 		return commonParams.ProviderInstance{}, errors.Wrap(err, "fetching create args")
 	}
 
-	if err := l.launchInstance(ctx, args); err != nil {
+	if err := l.launchInstance(ctx, args, seed); err != nil {
 		return commonParams.ProviderInstance{}, errors.Wrap(err, "creating instance")
 	}
 
