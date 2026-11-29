@@ -17,10 +17,12 @@ package provider
 
 import (
 	"context"
+	"io"
 	"testing"
 
 	commonParams "github.com/cloudbase/garm-provider-common/params"
 	"github.com/cloudbase/garm-provider-incus/config"
+	incus "github.com/lxc/incus/client"
 	"github.com/lxc/incus/shared/api"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/mock"
@@ -202,7 +204,8 @@ func TestGetCreateInstanceArgsContainer(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ret, err := l.getCreateInstanceArgs(ctx, tt.bootstrapParams, specs)
+			ret, seed, err := l.getCreateInstanceArgs(ctx, tt.bootstrapParams, specs)
+			require.Empty(t, seed)
 			if tt.errString != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.errString)
@@ -371,7 +374,8 @@ func TestGetCreateInstanceArgsVM(t *testing.T) {
 
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			ret, err := l.getCreateInstanceArgs(ctx, tt.bootstrapParams, specs)
+			ret, seed, err := l.getCreateInstanceArgs(ctx, tt.bootstrapParams, specs)
+			require.Empty(t, seed)
 			if tt.errString != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tt.errString)
@@ -438,8 +442,114 @@ func TestLaunchInstance(t *testing.T) {
 		Timeout: -1,
 	}, "").Return(mockOp, nil)
 
-	err := l.launchInstance(ctx, createArgs)
+	err := l.launchInstance(ctx, createArgs, "")
 	require.NoError(t, err)
+}
+
+func TestLaunchEmptyInstanceSeedsStoppedRoot(t *testing.T) {
+	ctx := context.Background()
+	const name = "host-install"
+	l := &Incus{cfg: &config.Incus{
+		InstanceType: "container", EmptySourceFlavor: "cifast-host-install",
+	}}
+	// Reuse the normal cloud-config render path stubs from the image tests.
+	tool := commonParams.RunnerApplicationDownload{
+		OS: ptr("linux"), Architecture: ptr("x86_64"),
+	}
+	params := commonParams.BootstrapInstance{
+		Name: name, Image: hostInstallImage, Flavor: l.cfg.EmptySourceFlavor,
+		OSType: commonParams.Linux, OSArch: commonParams.Amd64,
+		Tools: []commonParams.RunnerApplicationDownload{tool},
+	}
+	restoreFetch := DefaultToolFetch
+	restoreRender := DefaultGetCloudconfig
+	t.Cleanup(func() {
+		DefaultToolFetch = restoreFetch
+		DefaultGetCloudconfig = restoreRender
+	})
+	DefaultToolFetch = func(_ commonParams.OSType, _ commonParams.OSArch, tools []commonParams.RunnerApplicationDownload) (commonParams.RunnerApplicationDownload, error) {
+		return tools[0], nil
+	}
+	const rendered = "#cloud-config\n"
+	DefaultGetCloudconfig = func(_ commonParams.BootstrapInstance, _ commonParams.RunnerApplicationDownload, _ string) (string, error) {
+		return rendered, nil
+	}
+
+	for _, writeFails := range []bool{false, true} {
+		testName := "before start"
+		if writeFails {
+			testName = "failed write prevents start"
+		}
+		t.Run(testName, func(t *testing.T) {
+			cli := new(MockIncusServer)
+			l.cli = cli
+			cli.On("GetProfileNames").Return([]string{l.cfg.EmptySourceFlavor}, nil).Once()
+			args, seed, err := l.getCreateInstanceArgs(ctx, params, extraSpecs{DisableUpdates: true})
+			require.NoError(t, err)
+			require.Equal(t, "none", args.Source.Type)
+			require.Equal(t, rendered, seed)
+			require.NotContains(t, args.Config, "user.user-data")
+			for _, field := range []string{"security.guestapi", "security.privileged", "security.nesting"} {
+				require.Equal(t, "false", args.Config[field])
+			}
+
+			created := new(MockOperation)
+			createCall := cli.On("CreateInstance", args).Return(created, nil).Once()
+			createWait := created.On("Wait").Return(nil).Once().NotBefore(createCall)
+			previous := createWait
+			dirs := []string{"/var", "/var/lib", "/var/lib/cloud", "/var/lib/cloud/seed", "/var/lib/cloud/seed/nocloud"}
+			for index, dir := range dirs {
+				mode := 0o700
+				if index < 2 {
+					mode = 0o755
+				}
+				previous = cli.On("CreateInstanceFile", name, dir, incus.InstanceFileArgs{
+					Mode: mode, Type: "directory",
+				}).Return(nil).Once().NotBefore(previous)
+			}
+			var writeErr error
+			if writeFails {
+				writeErr = assert.AnError
+			}
+			files := []struct {
+				path    string
+				content string
+				err     error
+			}{
+				{"meta-data", "instance-id: \"host-install\"\n", nil},
+				{"user-data", rendered, writeErr},
+			}
+			for _, file := range files {
+				previous = cli.On("CreateInstanceFile", name, dirs[len(dirs)-1]+"/"+file.path, mock.Anything).
+					Run(func(args mock.Arguments) {
+						value := args.Get(2).(incus.InstanceFileArgs)
+						require.Equal(t, int64(0), value.UID)
+						require.Equal(t, int64(0), value.GID)
+						require.Equal(t, 0o600, value.Mode)
+						require.Equal(t, "file", value.Type)
+						body, err := io.ReadAll(value.Content)
+						require.NoError(t, err)
+						require.Equal(t, file.content, string(body))
+					}).Return(file.err).Once().NotBefore(previous)
+			}
+			if !writeFails {
+				started := new(MockOperation)
+				startCall := cli.On("UpdateInstanceState", name, api.InstanceStatePut{
+					Action: "start", Timeout: -1,
+				}, "").Return(started, nil).Once().NotBefore(previous)
+				started.On("Wait").Return(nil).Once().NotBefore(startCall)
+				t.Cleanup(func() { started.AssertExpectations(t) })
+			}
+			err = l.launchInstance(ctx, args, seed)
+			if writeFails {
+				require.ErrorIs(t, err, writeErr)
+			} else {
+				require.NoError(t, err)
+			}
+			created.AssertExpectations(t)
+			cli.AssertExpectations(t)
+		})
+	}
 }
 
 func TestCreateInstance(t *testing.T) {

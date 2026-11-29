@@ -16,6 +16,8 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v3
+        with:
+          fetch-depth: 2
 
       - name: Setup Golang
         uses: actions/setup-go@v3
@@ -26,6 +28,35 @@ jobs:
 
       - name: Run GARM Go Tests
         run: make go-test
+
+      - name: Build and hash the Linux provider
+        if: github.event_name == 'pull_request' && github.base_ref == 'release/v0.1'
+        env:
+          CGO_ENABLED: "0"
+          GOTOOLCHAIN: local
+          GOARCH: amd64
+          GOOS: linux
+          SOURCE_HEAD: ${{ github.event.pull_request.head.sha }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(git rev-parse 'HEAD^{tree}')" = "$(git rev-parse "${SOURCE_HEAD}^{tree}")"
+          go build -mod=vendor -trimpath -buildvcs=false \
+            -ldflags "-s -w -X github.com/cloudbase/garm-provider-incus/provider.Version=v0.1.5-cifast-hi.${SOURCE_HEAD:0:12}" \
+            -o garm-provider-incus-hi .
+          sha256sum garm-provider-incus-hi
+          gzip -n -9 garm-provider-incus-hi
+          sha256sum garm-provider-incus-hi.gz
+          test "$(stat -c %s garm-provider-incus-hi.gz)" -le 5000000
+
+      - name: Retain the bounded provider build
+        if: github.event_name == 'pull_request' && github.base_ref == 'release/v0.1'
+        uses: actions/upload-artifact@v4
+        with:
+          name: garm-provider-incus-hi-linux-amd64
+          path: garm-provider-incus-hi.gz
+          if-no-files-found: error
+          retention-days: 7
 
   go-tests-windows:
     runs-on: windows-latest

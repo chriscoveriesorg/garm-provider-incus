@@ -47,10 +47,12 @@ You can also use locally uploaded images. Check out the [performance considerati
 
 `empty_source_flavor` opts one configured Linux container profile into the
 `cifast-host-install` image selector. For that exact profile and selector,
-the provider requests an empty Incus instance and supplies the usual GARM
-cloud-config. The scale set must set `disable_updates` and leave
-`extra_packages` empty. Provision the boot files, private runner state and
-approved read-only program mounts before selecting the profile in GARM.
+the provider creates an empty Incus instance with the guest API, privilege
+and nesting disabled. Before starting it, the provider installs the GARM
+cloud-config as a root-only NoCloud seed in its private root filesystem.
+The scale set must set `disable_updates` and leave `extra_packages` empty.
+Provision the NoCloud consumer, private runner state and approved read-only
+program mounts before selecting the profile in GARM.
 
 ### Incus Security considerations
 
