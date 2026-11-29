@@ -38,6 +38,8 @@ var _ execution.ExternalProvider = &Incus{}
 
 var Version = "v0.0.0-unknown"
 
+const hostInstallImage = "cifast-host-install"
+
 const (
 	// We look for this key in the config of the instances to determine if they are
 	// created by us or not.
@@ -188,6 +190,27 @@ func (l *Incus) secureBootEnabled() string {
 	return "false"
 }
 
+func (l *Incus) resolveInstanceSource(params commonParams.BootstrapInstance, specs extraSpecs, arch string) (api.InstanceSource, error) {
+	instanceType := l.cfg.GetInstanceType()
+	approvedFlavor := l.cfg.EmptySourceFlavor != "" && params.Flavor == l.cfg.EmptySourceFlavor
+	if params.Image != hostInstallImage {
+		if approvedFlavor {
+			return api.InstanceSource{}, runnerErrors.NewBadRequestError("the empty-source flavor requires cifast-host-install")
+		}
+		return l.imageManager.getInstanceSource(params.Image, instanceType, arch, l.cli)
+	}
+	if !approvedFlavor {
+		return api.InstanceSource{}, runnerErrors.NewBadRequestError("cifast-host-install requires the configured empty-source flavor")
+	}
+	if instanceType != config.IncusImageContainer || params.OSType != commonParams.Linux {
+		return api.InstanceSource{}, runnerErrors.NewBadRequestError("cifast-host-install requires a Linux container")
+	}
+	if !specs.DisableUpdates || len(specs.ExtraPackages) != 0 {
+		return api.InstanceSource{}, runnerErrors.NewBadRequestError("cifast-host-install requires disabled updates and no extra packages")
+	}
+	return api.InstanceSource{Type: "none"}, nil
+}
+
 func (l *Incus) getCreateInstanceArgs(ctx context.Context, bootstrapParams commonParams.BootstrapInstance, specs extraSpecs) (api.InstancesPost, error) {
 	if bootstrapParams.Name == "" {
 		return api.InstancesPost{}, runnerErrors.NewBadRequestError("missing name")
@@ -203,7 +226,7 @@ func (l *Incus) getCreateInstanceArgs(ctx context.Context, bootstrapParams commo
 	}
 
 	instanceType := l.cfg.GetInstanceType()
-	instanceSource, err := l.imageManager.getInstanceSource(bootstrapParams.Image, instanceType, arch, l.cli)
+	instanceSource, err := l.resolveInstanceSource(bootstrapParams, specs, arch)
 	if err != nil {
 		return api.InstancesPost{}, errors.Wrap(err, "getting instance source")
 	}

@@ -215,6 +215,66 @@ func TestGetCreateInstanceArgsContainer(t *testing.T) {
 	}
 }
 
+func TestResolveHostInstallInstanceSource(t *testing.T) {
+	const hostFlavor = "garm-host-install-m7-cache"
+	providerConfig := config.Incus{
+		InstanceType:      config.IncusImageContainer,
+		EmptySourceFlavor: hostFlavor,
+	}
+	params := commonParams.BootstrapInstance{
+		Image:  hostInstallImage,
+		Flavor: hostFlavor,
+		OSType: commonParams.Linux,
+	}
+	specs := extraSpecs{DisableUpdates: true}
+
+	t.Run("approved Linux container uses no image client", func(t *testing.T) {
+		l := &Incus{cfg: &providerConfig}
+		source, err := l.resolveInstanceSource(params, specs, "x86_64")
+		require.NoError(t, err)
+		require.Equal(t, api.InstanceSource{Type: "none"}, source)
+	})
+
+	tests := []struct {
+		name    string
+		change  func(*config.Incus, *commonParams.BootstrapInstance, *extraSpecs)
+		message string
+	}{
+		{"provider disabled", func(c *config.Incus, _ *commonParams.BootstrapInstance, _ *extraSpecs) {
+			c.EmptySourceFlavor = ""
+		}, "configured empty-source flavor"},
+		{"serving image flavor", func(_ *config.Incus, p *commonParams.BootstrapInstance, _ *extraSpecs) {
+			p.Flavor = "garm-rust-root20-m7-cache"
+		}, "configured empty-source flavor"},
+		{"serving image with host flavor", func(_ *config.Incus, p *commonParams.BootstrapInstance, _ *extraSpecs) {
+			p.Image = "claw-rust-runner-v4"
+		}, "empty-source flavor requires cifast-host-install"},
+		{"VM", func(c *config.Incus, _ *commonParams.BootstrapInstance, _ *extraSpecs) {
+			c.InstanceType = config.IncusImageVirtualMachine
+		}, "requires a Linux container"},
+		{"Windows", func(_ *config.Incus, p *commonParams.BootstrapInstance, _ *extraSpecs) {
+			p.OSType = commonParams.Windows
+		}, "requires a Linux container"},
+		{"updates enabled", func(_ *config.Incus, _ *commonParams.BootstrapInstance, s *extraSpecs) {
+			s.DisableUpdates = false
+		}, "requires disabled updates"},
+		{"extra curl package", func(_ *config.Incus, _ *commonParams.BootstrapInstance, s *extraSpecs) {
+			s.ExtraPackages = []string{"curl"}
+		}, "requires disabled updates and no extra packages"},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			conf, request, extra := providerConfig, params, specs
+			test.change(&conf, &request, &extra)
+			l := &Incus{cfg: &conf}
+			source, err := l.resolveInstanceSource(request, extra, "x86_64")
+			require.ErrorContains(t, err, test.message)
+			require.Equal(t, api.InstanceSource{}, source)
+		})
+	}
+}
+
 func TestGetCreateInstanceArgsVM(t *testing.T) {
 	ctx := context.Background()
 	cli := new(MockIncusServer)
