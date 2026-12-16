@@ -82,6 +82,10 @@ func NewConfig(cfgFile string) (*Incus, error) {
 
 // Incus holds connection information for an Incus cluster.
 type Incus struct {
+	// RetirementHelper is an optional absolute path to the configured storage
+	// owner transport. The protocol is enabled only by a matching controller.
+	RetirementHelper string `toml:"retirement_helper" json:"retirement-helper,omitempty"`
+
 	// UnixSocket is the path on disk to the Incus unix socket. If defined,
 	// this is prefered over connecting via HTTPs.
 	UnixSocket string `toml:"unix_socket_path" json:"unix-socket-path"`
