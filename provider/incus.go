@@ -18,6 +18,7 @@ package provider
 import (
 	"context"
 	"fmt"
+	"os"
 	"sync"
 	"time"
 
@@ -233,6 +234,12 @@ func (l *Incus) getCreateInstanceArgs(ctx context.Context, bootstrapParams commo
 		poolIDKey:           bootstrapParams.PoolID,
 	}
 
+	if generation := os.Getenv("GARM_INSTANCE_GENERATION"); generation != "" {
+		if !uuidPattern.MatchString(generation) {
+			return api.InstancesPost{}, fmt.Errorf("invalid creation generation")
+		}
+		configMap[generationKey] = generation
+	}
 	if instanceType == config.IncusImageVirtualMachine {
 		configMap["security.secureboot"] = l.secureBootEnabled()
 	}
@@ -255,6 +262,9 @@ func (l *Incus) launchInstance(ctx context.Context, createArgs api.InstancesPost
 	cli, err := l.getCLI(ctx)
 	if err != nil {
 		return errors.Wrap(err, "fetching client")
+	}
+	if err := l.admit(ctx, createArgs); err != nil {
+		return err
 	}
 	// Get Incus to create the instance (background operation)
 	op, err := cli.CreateInstance(createArgs)
@@ -334,6 +344,20 @@ func (l *Incus) DeleteInstance(ctx context.Context, instance string) error {
 		return errors.Wrap(err, "fetching client")
 	}
 
+	if version := os.Getenv("GARM_RETIREMENT_PROTOCOL"); version != "" {
+		if version != "1" || os.Getenv("GARM_COMMAND") != "DeleteInstance" || os.Getenv("GARM_INSTANCE_ID") != instance {
+			return fmt.Errorf("invalid retirement command")
+		}
+		if err := l.retire(ctx, cli, instance); err != nil {
+			return err
+		}
+		_, err = fmt.Fprintln(os.Stdout, "done")
+		return err
+	}
+	if l.cfg.RetirementHelper != "" {
+		return fmt.Errorf("retirement-aware controller required")
+	}
+
 	if err := l.stopForDelete(ctx, instance); err != nil {
 		if isNotFoundError(err) {
 			return nil
@@ -346,6 +370,10 @@ func (l *Incus) DeleteInstance(ctx context.Context, instance string) error {
 		}
 	}
 
+	return removeInstance(cli, instance)
+}
+
+func removeInstance(cli InstanceServerInterface, instance string) error {
 	opResponse := make(chan struct {
 		op  incus.Operation
 		err error
@@ -374,7 +402,7 @@ func (l *Incus) DeleteInstance(ctx context.Context, instance string) error {
 
 	opTimeout, cancel := context.WithTimeout(context.Background(), time.Second*60)
 	defer cancel()
-	err = op.WaitContext(opTimeout)
+	err := op.WaitContext(opTimeout)
 	if err != nil {
 		if isNotFoundError(err) {
 			return nil
