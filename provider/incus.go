@@ -263,6 +263,9 @@ func (l *Incus) launchInstance(ctx context.Context, createArgs api.InstancesPost
 	if err != nil {
 		return errors.Wrap(err, "fetching client")
 	}
+	if err := l.admit(ctx, createArgs); err != nil {
+		return err
+	}
 	// Get Incus to create the instance (background operation)
 	op, err := cli.CreateInstance(createArgs)
 	if err != nil {
