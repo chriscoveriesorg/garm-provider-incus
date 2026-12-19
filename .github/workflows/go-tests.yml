@@ -10,6 +10,9 @@ on:
 
 jobs:
   go-tests-linux:
+    # This public fork stays off cifast fleet runners; its reviewed
+    # provider binary is built offline by cifast runner-build instead.
+    if: github.repository != 'chriscoveriesorg/garm-provider-incus'
     runs-on: ubuntu-latest
 
     steps:
@@ -27,6 +30,9 @@ jobs:
         run: make go-test
 
   go-tests-windows:
+    # This public fork stays off cifast fleet runners; its reviewed
+    # provider binary is built offline by cifast runner-build instead.
+    if: github.repository != 'chriscoveriesorg/garm-provider-incus'
     runs-on: windows-latest
 
     steps:
