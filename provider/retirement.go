@@ -83,6 +83,12 @@ func (r retirementRequest) fence(ctx context.Context, cli InstanceServerInterfac
 	return nil
 }
 
+// The whole owner exchange is one budget for both verbs: the helper's lock
+// wait (20 s), a fresh work alarm after acquisition (22 s) and its interpreter
+// start must fit inside it. The helper carries the same value as a named
+// constant so neither side moves alone.
+const ownerExchangeTimeout = 45 * time.Second
+
 // The helper can prepare one identity or refuse. No device path crosses
 // the interface. A connection loss after commit requires reconciliation.
 func (r *retirementRequest) owner(ctx context.Context, path string, cli InstanceServerInterface, absent bool) error {
@@ -93,7 +99,7 @@ func (r *retirementRequest) owner(ctx context.Context, path string, cli Instance
 		}
 		return nil
 	}
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, ownerExchangeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path)
 	cmd.Env = []string{"LANG=C"}

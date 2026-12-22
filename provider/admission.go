@@ -11,7 +11,6 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
-	"time"
 
 	"github.com/lxc/incus/v7/shared/api"
 )
@@ -68,7 +67,7 @@ func (l *Incus) admit(ctx context.Context, args api.InstancesPost) error {
 	if err := json.NewEncoder(&input).Encode(request); err != nil || input.Len() > 2048 {
 		return fmt.Errorf("admit unreadable profile-request")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 25*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, ownerExchangeTimeout)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, path)
 	cmd.Env = []string{"LANG=C"}
